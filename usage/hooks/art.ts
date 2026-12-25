@@ -3,7 +3,7 @@
 // Pure: nothing here touches the engine.
 
 import { ADVANCE, INTER_400, INTER_500, INTER_600 } from './font'
-import type { Tone } from '../types'
+import type { Tone, Ttl } from '../types'
 
 export type Mode = 'warm' | 'cold'
 export type Kind = 'wide' | 'stacked' | 'tight'
@@ -80,32 +80,73 @@ export const hueOf = (p: Palette, mode: Mode): string => (mode === 'warm' ? p.sa
 export const WORD: Record<Mode, string> = { warm: 'WARM', cold: 'COLD' }
 
 // ---------- The cache clock ----------
-/** The prompt cache lives an hour after the last request that read or wrote it. */
-export const TTL_MIN = 60
-export const TTL_MS = TTL_MIN * 60 * 1000
+/** How long the prompt cache lives after a request: 5 minutes, or an hour where the engine asks for it. */
+export const TTL_MS: Record<Ttl, number> = { '5m': 5 * 60_000, '1h': 60 * 60_000 }
 
 // ---------- Prices ----------
-// Estimates, not your bill. $ per million tokens: input, and the cache read.
-// A cold message re-writes the whole context to the 1-hour cache at 2x input;
-// a warm one reads it at the cache-read rate. Edit this table when prices change.
-export type Model = { id: string; name: string; input: number; read: number }
-export const MODELS: Model[] = [
-  { id: 'fable', name: 'Fable', input: 10, read: 0.25 },
-  { id: 'opus', name: 'Opus', input: 4, read: 0.2 },
-  { id: 'sonnet', name: 'Sonnet', input: 2, read: 0.2 },
-  { id: 'haiku', name: 'Haiku', input: 0.5, read: 0.05 },
-]
+// Estimates, not your bill: list prices in $ per million tokens, input and cache
+// read, from platform.claude.com/docs/en/about-claude/pricing (December 2026).
+// A cache write costs 1.25x input for 5 minutes and 2x for an hour. `over` holds
+// the rates of a prompt longer than `at` tokens. Edit this table when prices
+// change; a version that isn't in it gets no price rather than a wrong one.
+type Rate = { input: number; read: number }
+export type Model = Rate & { id: string; family: string; name: string; over?: Rate & { at: number } }
 
-/** Which row of MODELS a model id belongs to, or null for one the band doesn't price. */
-export const familyOf = (model: string | null | undefined): string | null => {
-  const m = (model ?? '').toLowerCase()
-  return MODELS.find(x => m.includes(x.id))?.id ?? null
+const FAMILIES: Record<string, string> = { fable: 'Fable', opus: 'Opus', sonnet: 'Sonnet', haiku: 'Haiku' }
+const row = (id: string, input: number, read: number, over?: Model['over']): Model => {
+  const family = id.split('-')[0] ?? id
+  return { id, family, name: FAMILIES[family] ?? family, input, read, ...(over ? { over } : {}) }
 }
 
-export const coldCost = (m: Model, tokens: number): number => (tokens / 1e6) * m.input * 2
-export const warmCost = (m: Model, tokens: number): number => (tokens / 1e6) * m.read
-export const costOf = (m: Model, mode: Mode, tokens: number): number => (mode === 'cold' ? coldCost(m, tokens) : warmCost(m, tokens))
+/** Newest first within a family: the first row of each is the one the card compares with. */
+export const MODELS: Model[] = [
+  row('fable-5-2', 8, 0.2),
+  row('fable-5-1', 10, 0.25),
+  row('fable-5', 10, 1),
+  row('opus-5-6', 4, 0.2),
+  row('opus-5-5', 4, 0.2),
+  row('opus-5', 5, 0.5),
+  row('opus-4-8', 5, 0.5),
+  row('opus-4-7', 5, 0.5),
+  row('opus-4-6', 5, 0.5),
+  row('opus-4-5', 5, 0.5),
+  row('sonnet-5-6', 2, 0.1),
+  row('sonnet-5-5', 2, 0.1),
+  row('sonnet-5', 2, 0.2),
+  row('sonnet-4-6', 3, 0.3),
+  row('sonnet-4-5', 3, 0.3),
+  row('haiku-5-5', 0.1, 0.01, { at: 100_000, input: 0.5, read: 0.05 }),
+  row('haiku-4-5', 1, 0.1),
+]
+
+/** A model id's family and version, as MODELS spells it: `claude-opus-5-6[1m]` is `opus-5-6`; null for any other id. */
+export const versionOf = (model: string | null | undefined): string | null => {
+  const m = /(fable|opus|sonnet|haiku)-(\d{1,2})(?!\d)(?:-(\d{1,2})(?!\d))?/.exec((model ?? '').toLowerCase())
+  return m ? [m[1], m[2], m[3]].filter(Boolean).join('-') : null
+}
+
+export const modelOf = (version: string | null): Model | undefined => MODELS.find(m => m.id === version)
+const rateOf = (m: Model, prompt: number): Rate => (m.over && prompt > m.over.at ? m.over : m)
+
+/** What writing `tokens` to the cache costs, in a prompt of `prompt` tokens. */
+export const writeCost = (m: Model, tokens: number, ttl: Ttl, prompt = tokens): number =>
+  (tokens / 1e6) * rateOf(m, prompt).input * (ttl === '1h' ? 2 : 1.25)
+export const readCost = (m: Model, tokens: number): number => (tokens / 1e6) * rateOf(m, tokens).read
+
+/** Loading the context for the next message: a read on the model whose cache is live, a full write on any other. */
+export const costOf = (m: Model, v: CacheView): number =>
+  v.live && m.id === v.heldBy ? readCost(m, v.tokens) : writeCost(m, v.rewrite, v.ttl)
+
+/** The four models the card compares: this session's version, the one holding the cache, else the family's newest. */
+export const columnsOf = (v: CacheView): Model[] =>
+  Object.keys(FAMILIES).flatMap(f => {
+    const all = MODELS.filter(m => m.family === f)
+    return all.find(m => m.id === v.mine) ?? all.find(m => m.id === v.heldBy) ?? all[0] ?? []
+  })
+
 export const usd = (n: number): string => '$' + n.toFixed(2)
+/** An estimated price: marked as one, and never a bare zero. */
+export const est = (n: number): string => (n > 0 && n < 0.005 ? '<$0.01' : `~${n >= 10 ? '$' + Math.round(n) : usd(n)}`)
 /** Where the context bar turns ochre, as a percent of the window. */
 export const CTX_AT = 80
 /** Where the last turn's cache hit rate stops reading as healthy, as a percent. */
@@ -128,28 +169,41 @@ export const fmtSpan = (ms: number): string => {
 
 /** What every drawing of the cache reads. */
 export type CacheView = {
+  /** Warm when the next message reads the cache, cold when it re-writes it. */
   mode: Mode
+  /** Whether the cache is still there; cold and live means the session moved to another model. */
+  live: boolean
   /** How long since the last request, written out: 3d 9h, 18m. */
   idle: string
-  /** The same in whole minutes, for the warm countdown. */
-  idleMin: number
-  /** Minutes until the cache goes cold; 0 once it has. */
+  /** How long the cache lives after a request. */
+  ttl: Ttl
+  /** Milliseconds until the cache expires; 0 once it has. */
+  leftMs: number
+  /** The same in whole minutes, rounded up. */
   leftMin: number
+  /** Why the next message re-writes the context; empty while warm. */
+  why: string
   /** Context the next request re-sends. */
   tokens: number
+  /** The part of it a cold cache has to write again. */
+  rewrite: number
   /** The model's context window; 0 when unknown. */
   window: number
-  /** This session's MODELS id, or null when the model isn't priced. */
+  /** The version this session's next message runs on, or null when it isn't one the band knows. */
   mine: string | null
+  /** The version whose cache it is. */
+  heldBy: string | null
   /** Share of the last turn's input the cache served, 0 to 1; null before a turn. */
   hit: number | null
+  /** Why the last turn missed the cache; null when it didn't. */
+  miss: string | null
   /** What the session has cost, in dollars; null when the host keeps no ledger. */
   spend: number | null
-  /** Of that, the estimated cost of cache re-writes after the cache had gone cold. */
-  cold: number
+  /** Of that, the estimated cost of writing again what the cache had held. */
+  rewrites: number
 }
 
-export const mineModel = (v: CacheView): Model | undefined => MODELS.find(m => m.id === v.mine)
+export const mineModel = (v: CacheView): Model | undefined => modelOf(v.mine)
 
 // ---------- SVG helpers ----------
 const FACES: Record<400 | 500 | 600, string> = { 400: INTER_400, 500: INTER_500, 600: INTER_600 }
@@ -258,9 +312,9 @@ export const roboSvg = (mode: Mode, p: Palette): string => svgDoc(ROBO_SIZE, ROB
 export const cardScale = (W: number): number => (W >= 900 ? 1.45 : W >= 640 ? 1.2 : 1)
 
 /**
- * The band's width in CSS pixels for a column count: a cell is about 16 px in
- * the app's code font, and the engine keeps five cells for its [-]. The card is drawn at this
- * width and the app scales it down to the slot, keeping its proportions.
+ * The band's width in CSS pixels for a column count: a column counted
+ * as 16 px, plus the five cells the engine keeps for its [-]. The card is drawn at this
+ * width and the app scales it to the slot, keeping its proportions.
  */
 export const bandPx = (columns: number): number => (columns + 5) * 16
 
@@ -291,7 +345,7 @@ export const cardSvg = (v: CacheView, W: number, p: Palette): { source: string; 
     )
   }
 
-  // How long since the last reply, and how much of the warm hour is left.
+  // How long since the last request, and how much of the cache's life is left.
   const zoneIdle = (x: number, y: number, w: number, h: number) => {
     const cx = x + IN
     const cw = w - IN * 2
@@ -300,20 +354,21 @@ export const cardSvg = (v: CacheView, W: number, p: Palette): { source: string; 
     const chip = chipShapes(cx + n(20), y + n(12), WORD[v.mode], hue, p.onAccent, n(12))
     g += chip.svg + overline(cx + n(20) + chip.w + 8, y + n(27), 'IDLE', p, OV)
     g += headline(x, y, w, v.idle, '')
-    g += track(cx, y + h - n(40), cw, cold ? 0 : v.leftMin / TTL_MIN, hue, p, BAR)
-    g += text(cx, y + h - n(14), cold ? 'cache expired' : `cold in ${v.leftMin}m`, { size: BODY, weight: 500, fill: hue })
-    g += text(cx + cw, y + h - n(14), '1h after a reply', { size: BODY, fill: p.muted, anchor: 'end' })
+    g += track(cx, y + h - n(40), cw, cold ? 0 : v.leftMs / TTL_MS[v.ttl], hue, p, BAR)
+    g += text(cx, y + h - n(14), cold ? v.why : `cold in ${v.leftMin}m`, { size: BODY, weight: 500, fill: hue })
+    g += text(cx + cw, y + h - n(14), `${v.ttl} cache`, { size: BODY, fill: p.muted, anchor: 'end' })
     return g
   }
 
-  // How much the cache holds, as a share of the context window.
+  // How much the cache holds, or has to be written again, as a share of the context window.
   const zoneSize = (x: number, y: number, w: number, h: number) => {
     const cx = x + IN
     const cw = w - IN * 2
-    const share = v.window > 0 ? Math.min(1, v.tokens / v.window) : 0
+    const size = cold ? v.rewrite : v.tokens
+    const share = v.window > 0 ? Math.min(1, size / v.window) : 0
     let g = zone(x, y, w, h)
-    g += overline(cx, y + n(27), cold ? 'RE-SENT IN FULL' : 'IN CACHE', p, OV)
-    g += headline(x, y, w, tok(v.tokens), 'tokens')
+    g += overline(cx, y + n(27), cold ? 'TO RE-WRITE' : 'IN CACHE', p, OV)
+    g += headline(x, y, w, tok(size), 'tokens')
     g += track(cx, y + h - n(40), cw, share, share * 100 >= CTX_AT ? p.amber : p.ink, p, BAR)
     g += text(cx, y + h - n(14), v.window > 0 ? `${Math.round(share * 100)}% of the ${tok(v.window)} context` : 'context window unknown', { size: BODY, fill: p.muted })
     return g
@@ -327,35 +382,48 @@ export const cardSvg = (v: CacheView, W: number, p: Palette): { source: string; 
     const ok = hit !== null && hit * 100 >= HIT_OK
     let g = zone(x, y, w, h)
     g += overline(cx, y + n(27), 'LAST TURN', p, OV)
-    g += headline(x, y, w, hit === null ? '–' : `${Math.round(hit * 100)}%`, 'from cache')
+    const big = hit === null ? '–' : `${Math.round(hit * 100)}%`
+    g += headline(x, y, w, big, 'from cache')
+    // Why it missed goes under the title; where the card is too narrow for that, in place of the session's cost, which the row shows too.
+    const missed = v.miss ? { words: `missed: ${v.miss}`, style: { size: BODY, weight: 500 as const, fill: p.amber } } : null
+    const fits = missed && measure(missed.words, BODY, 500) + measure(big, BIG, 500) + measure('from cache', n(15), 400) + n(20) <= cw
+    if (missed && fits) g += text(cx, y + n(46), missed.words, missed.style)
     g += track(cx, y + h - n(40), cw, hit ?? 0, ok ? p.sage : p.amber, p, BAR)
-    const spent = v.spend === null ? 'session cost unknown' : `session ${usd(v.spend)}${v.cold > 0 ? ` · ${usd(v.cold)} re-writes` : ''}`
-    g += text(cx, y + h - n(14), spent, { size: BODY, fill: p.muted })
+    const spent = v.spend === null ? 'session cost unknown' : `session ~${usd(v.spend)}${v.rewrites > 0 ? ` · ${est(v.rewrites)} re-writes` : ''}`
+    g += missed && !fits ? text(cx, y + h - n(14), missed.words, missed.style) : text(cx, y + h - n(14), spent, { size: BODY, fill: p.muted })
     return g
   }
 
-  // What the next message costs on each model: per model, the cost over the name,
-  // then a column that runs the chart's full height. One scale for both states (the
-  // dearest cold re-cache), so a warm read shows as the small column it is.
+  // What loading the context for the next message costs on each model: per model, the
+  // cost over the name, then a column that runs the chart's full height. A switch
+  // re-writes the whole context, so while warm only this session's model is cheap.
   const zoneCost = (x: number, y: number, w: number, h: number) => {
     const cx = x + IN
     const cw = w - IN * 2
+    const models = columnsOf(v)
     let g = zone(x, y, w, h)
-    g += overline(cx, y + n(27), cold ? 'NEXT MESSAGE COSTS' : 'NEXT, CACHED', p, OV)
-    const top = Math.max(...MODELS.map(m => coldCost(m, v.tokens)))
-    const pw = cw / MODELS.length
-    const colW = n(14)
+    const title = 'NEXT, CONTEXT ONLY'
+    g += overline(cx, y + n(27), title, p, OV)
+    const note = 'switch = re-write'
+    if (!cold && measure(title, OV, 600, 0.08) + measure(note, OV, 400) + n(12) <= cw) {
+      g += text(cx + cw, y + n(27), note, { size: OV, fill: p.muted, anchor: 'end' })
+    }
+    const top = Math.max(...models.map(m => writeCost(m, v.rewrite, v.ttl)))
+    const pw = cw / models.length
+    const widest = Math.max(...models.flatMap(m => [est(costOf(m, v)), m.name].map(s => measure(s, BODY, 600))))
+    // The columns slim down before they touch the words.
+    const colW = Math.max(4, Math.min(n(14), Math.floor(pw - widest - n(10))))
     const chartTop = y + n(40)
     const chartBottom = y + h - n(14)
     const chartH = chartBottom - chartTop
-    MODELS.forEach((m, i) => {
+    models.forEach((m, i) => {
       const mine = m.id === v.mine
       const x0 = cx + i * pw
-      const cost = costOf(m, v.mode, v.tokens)
-      const tw = Math.max(measure(usd(cost), BODY, mine ? 600 : 400), measure(m.name, BODY, mine ? 600 : 400))
+      const cost = costOf(m, v)
+      const tw = Math.max(measure(est(cost), BODY, mine ? 600 : 400), measure(m.name, BODY, mine ? 600 : 400))
       const bx = Math.min(x0 + tw + n(10), x0 + pw - colW - n(4))
       const bh = top > 0 ? Math.max(3, Math.round((cost / top) * chartH)) : 3
-      g += text(x0, chartTop + BODY, usd(cost), { size: BODY, weight: mine ? 600 : 400, fill: mine ? p.ink : p.muted })
+      g += text(x0, chartTop + BODY, est(cost), { size: BODY, weight: mine ? 600 : 400, fill: mine ? p.ink : p.muted })
       g += text(x0, chartBottom, m.name, { size: BODY, weight: mine ? 600 : 400, fill: mine ? p.ink : p.muted })
       g += `<rect x="${r1(bx)}" y="${r1(chartTop)}" width="${colW}" height="${r1(chartH)}" rx="3" fill="${p.empty}"/>`
       g += `<rect x="${r1(bx)}" y="${r1(chartBottom - bh)}" width="${colW}" height="${bh}" rx="3" fill="${mine ? hue : mix(p.muted, p.bg, 0.3)}"/>`
@@ -376,11 +444,11 @@ export const cardSvg = (v: CacheView, W: number, p: Palette): { source: string; 
   const h = top + H + PAD
   const body = `<rect width="${W}" height="${h}" fill="${p.bg}"/><g transform="translate(0 ${top})">${g}</g>`
   const mine = mineModel(v)
-  const price = mine ? ` Next message on ${mine.name}: ${usd(costOf(mine, v.mode, v.tokens))}.` : ''
-  const turn = v.hit === null ? '' : ` Last turn ${Math.round(v.hit * 100)}% read from cache.`
-  const spent = v.spend === null ? '' : ` Session ${usd(v.spend)}.`
+  const price = mine ? ` Loading the context for the next message on ${mine.name}: ${est(costOf(mine, v))}.` : ''
+  const turn = v.hit === null ? '' : ` Last turn ${Math.round(v.hit * 100)}% read from cache${v.miss ? `, missed: ${v.miss}` : ''}.`
+  const spent = v.spend === null ? '' : ` Session ~${usd(v.spend)}.`
   const alt = cold
-    ? `Cache cold. Idle ${v.idle}. Next message re-sends ${tok(v.tokens)} tokens.${turn}${spent}${price}`
+    ? `Cache cold: ${v.why}. Idle ${v.idle}. Next message re-writes ${tok(v.rewrite)} tokens.${turn}${spent}${price}`
     : `Cache warm. Goes cold in ${v.leftMin} minutes. ${tok(v.tokens)} tokens cached.${turn}${spent}${price}`
   return { source: svgDoc(W, h, body, [400, 500, 600]), w: W, h, alt }
 }

@@ -1,10 +1,10 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, RenderChildren } from 'claude-code'
+import type { EngineInterface, Register, RenderChildren, SessionPromptCache, TurnUsage } from 'claude-code'
 
-import type { CacheFacts, Fold, LastTurn, Spend, Tone, Window } from '../types'
+import type { CacheFacts, Fold, LastTurn, Spend, Tone, Ttl, Window } from '../types'
 import {
-  CTX_AT, HIT_OK, MODELS, PALETTE, ROBO_SIZE, TTL_MIN, TTL_MS, WORD,
-  bandPx, cardSvg, chipSvg, coldCost, costOf, familyOf, fmtSpan, hitOf, hueOf, mineModel, roboSvg, toneOf, tok, usd,
+  CTX_AT, HIT_OK, PALETTE, ROBO_SIZE, TTL_MS, WORD,
+  bandPx, cardSvg, chipSvg, columnsOf, costOf, est, fmtSpan, hitOf, hueOf, mineModel, modelOf, roboSvg, toneOf, tok, usd, versionOf, writeCost,
 } from './art'
 import type { CacheView, Palette } from './art'
 
@@ -13,19 +13,23 @@ import type { CacheView, Palette } from './art'
 // with the reset time; a window under 15% adds an ochre LOW.
 //
 // After the first reply it also tracks the prompt cache: WARM (sage, the robot
-// bobs slowly) for an hour after the last main-thread request, then COLD (teal,
-// the robot is still) with what the next message costs to re-send the chat.
+// bobs slowly) while the next message will read it, then COLD (teal, the robot is
+// still) with what the next message costs to write the chat again. The engine says
+// when the cache expires; where it hasn't yet (an older version, a session just
+// resumed), a clock from the last main-thread request stands in.
 // Beside the windows it shows how full the context is (CTX, ochre from 80%) and
 // what the session has cost (SESSION). The card adds how much of the last turn
-// the cache served and how much of the spend was cold re-writes. A chevron at
-// the top right folds the card; warm starts folded, cold starts open, and a
-// choice holds until the cache flips. Zero token cost: it reads the engine's own
-// figures and draws, and never calls a model. Subagents don't move the clock.
+// the cache served, why it missed, and how much of the spend was re-writes. A
+// chevron at the top right folds the card; warm starts folded, cold starts open,
+// and a choice holds until the cache flips. Zero token cost: it reads the engine's
+// own figures and draws, and never calls a model. Subagents don't move the clock.
 
 const CELLS = 10
 const TIGHT_CELLS = 6
 const LOW_AT = 15
-/** How often the band redraws, so the countdown and the warm-to-cold flip stay current. */
+/** The share of the cached tokens a request must write again to count as a miss: less is a trimmed message, not a lost cache. */
+const MISS_AT = 0.05
+/** How often the band redraws, so the countdowns stay current. */
 const TICK_MS = 30_000
 /** Cells a desktop SVG takes per px, as bandPx counts them. */
 const PX_PER_CELL = 12
@@ -37,7 +41,7 @@ export const CHEVRON = { open: '∨', closed: '∧' } as const
 const windows = atom({ plugin: 'usage', key: 'windows' } as const, [] as Window[])
 const cache = atom({ plugin: 'usage', key: 'cache' } as const, null as CacheFacts | null)
 const last = atom({ plugin: 'usage', key: 'last' } as const, null as LastTurn | null)
-const spend = atom({ plugin: 'usage', key: 'spend' } as const, { usd: null, cold: 0, pendingCold: false } as Spend)
+const spend = atom({ plugin: 'usage', key: 'spend' } as const, { usd: null, cold: 0 } as Spend)
 const fold = atom({ plugin: 'usage', key: 'fold' } as const, null as Fold | null)
 const tone = atom({ plugin: 'usage', key: 'tone' } as const, 'dark' as Tone)
 
@@ -59,6 +63,19 @@ export const fmtReset = (iso: string | undefined, now: number): string => {
   return fmtSpan(ms + 59_999) // round up: "resets 1m" until it has
 }
 
+/** Why the cache was missed, in the band's words: the engine's first likely cause. */
+export const whyOf = (causes: readonly string[] | undefined): string => {
+  const cause = causes?.[0]
+  if (!cause || cause === 'unknown') return 'cause unknown'
+  if (cause === 'ttl_expired_5m') return 'expired after 5m'
+  if (cause === 'ttl_expired_1h') return 'expired after 1h'
+  if (cause === 'likely_server_side') return 'dropped by the server'
+  return cause.replace(/_/g, ' ')
+}
+
+/** When the cache expires: the engine's word, else its lifetime from the last request. */
+const expiryOf = (c: CacheFacts): number => c.expiresAt ?? c.lastAt + TTL_MS[c.ttl ?? '1h']
+
 /** What the cache drawings read, or null until a request and its context size are known. */
 export const viewOf = (
   c: CacheFacts | null,
@@ -67,19 +84,30 @@ export const viewOf = (
   sp: Spend | null = null,
 ): CacheView | null => {
   if (!c || c.lastAt <= 0 || c.tokens <= 0) return null
-  const idleMs = Math.max(0, now - c.lastAt)
-  const idleMin = Math.floor(idleMs / 60000)
+  const expiry = expiryOf(c)
+  const live = expiry > now
+  const mine = versionOf(c.model)
+  const heldBy = versionOf(c.heldBy ?? c.model)
+  // The cache belongs to one model: a switch leaves it behind.
+  const moved = mine !== null && heldBy !== null && mine !== heldBy
+  const leftMs = Math.max(0, expiry - now)
   return {
-    mode: idleMs >= TTL_MS ? 'cold' : 'warm',
-    idle: fmtSpan(idleMs),
-    idleMin,
-    leftMin: Math.max(0, TTL_MIN - idleMin),
+    mode: live && !moved ? 'warm' : 'cold',
+    live,
+    idle: fmtSpan(Math.max(0, now - c.lastAt)),
+    ttl: c.ttl ?? '1h',
+    leftMs,
+    leftMin: Math.ceil(leftMs / 60_000),
+    why: live ? (moved ? 'model changed' : '') : expiry === 0 ? 'nothing cached' : `expired ${fmtSpan(now - expiry)} ago`,
     tokens: c.tokens,
+    rewrite: c.rewrite || c.tokens,
     window: c.window,
-    mine: familyOf(c.model),
+    mine,
+    heldBy,
     hit: l ? hitOf(l.read, l.write, l.input) : null,
+    miss: l?.miss ?? null,
     spend: sp?.usd ?? null,
-    cold: sp?.cold ?? 0,
+    rewrites: sp?.cold ?? 0,
   }
 }
 
@@ -103,9 +131,10 @@ export const partOf = (w: Window, cells: number, now: number): Part => {
 /** The cache's one-line summary: warm leads with time left, cold with the price. */
 export const summaryOf = (v: CacheView): { lead: string; rest: string } => {
   const mine = mineModel(v)
-  const price = mine ? `${usd(costOf(mine, v.mode, v.tokens))} next` : ''
+  const price = mine ? `${est(costOf(mine, v))} next` : ''
+  const idle = v.live ? v.why : `idle ${v.idle}`
   return v.mode === 'cold'
-    ? { lead: price || `idle ${v.idle}`, rest: price ? `idle ${v.idle}` : '' }
+    ? { lead: price || idle, rest: price ? idle : '' }
     : { lead: `${v.leftMin}m left`, rest: price }
 }
 
@@ -146,16 +175,69 @@ const measureSpend = async ($: EngineInterface): Promise<void> => {
   await update($, spend, s => ({ ...s, usd: u.cost?.usd ?? s.usd }))
 }
 
-/** Fresh context figures from the engine onto the cache facts, when it has them. */
-const measureCache = async ($: EngineInterface, lastAt: number | null, model: string | null): Promise<void> => {
+/** The engine's own cache figures onto the cache facts. */
+const withEngine = (c: CacheFacts, pc: SessionPromptCache | undefined): CacheFacts =>
+  pc ? { ...c, ttl: pc.ttl, expiresAt: pc.expiresAt ?? 0, rewrite: pc.recacheTokens } : c
+
+/** Fresh context and cache figures from the engine onto the cache facts, when it has them. */
+const measureCache = async ($: EngineInterface, lastAt: number, model: string | null): Promise<void> => {
   const u = await $.session.usage()
   const m = model ?? (await $.session.model())
-  await update($, cache, c => ({
-    lastAt: lastAt ?? c?.lastAt ?? 0,
-    tokens: u.context.tokens && u.context.tokens > 0 ? u.context.tokens : (c?.tokens ?? 0),
-    window: u.context.window || c?.window || 0,
-    model: m || c?.model || null,
-  }))
+  await update($, cache, c =>
+    withEngine(
+      {
+        ...c,
+        lastAt,
+        tokens: u.context.tokens && u.context.tokens > 0 ? u.context.tokens : (c?.tokens ?? 0),
+        window: u.context.window || c?.window || 0,
+        model: m || c?.model || null,
+        heldBy: model ?? c?.heldBy ?? m,
+      },
+      u.promptCache,
+    ),
+  )
+}
+
+/** The lifetime a request's writes were given, or null when it doesn't say. */
+const ttlOf = (u: TurnUsage): Ttl | null => (u.ephemeral_5m_input_tokens ? '5m' : u.ephemeral_1h_input_tokens ? '1h' : null)
+
+/**
+ * One main-thread response: what it left in the cache, and whether it wrote again
+ * what the one before had left there. Only that part is a miss; the rest of a
+ * write is new conversation. `before` is the facts as the request was sent.
+ */
+const settle = async ($: EngineInterface, turnId: string, before: CacheFacts | null, sentAt: number, u: TurnUsage): Promise<void> => {
+  const pc = (await $.session.usage()).promptCache
+  const read_ = u.cache_read_input_tokens
+  const write = u.cache_creation_input_tokens
+  const ttl = pc?.ttl ?? ttlOf(u) ?? before?.ttl ?? '1h'
+  const held = before?.cached ?? 0
+  const again = Math.min(write, Math.max(0, held - read_))
+  const missed = held > 0 && again >= held * MISS_AT
+  if (missed) {
+    const m = modelOf(versionOf(u.model))
+    if (m) {
+      const extra = writeCost(m, again, ttl, read_ + write + u.input_tokens)
+      await update($, spend, s => ({ ...s, cold: s.cold + extra }))
+    }
+  }
+  const lapsed = before !== null && sentAt >= expiryOf(before)
+  const why = pc ? whyOf(pc.lastMissCauses) : lapsed ? `expired after ${before.ttl ?? '1h'}` : 'cause unknown'
+  await update($, cache, c =>
+    c
+      ? withEngine({ ...c, ttl, model: u.model, heldBy: u.model, cached: read_ + write, miss: missed ? { turnId, why } : c.miss }, pc)
+      : c,
+  )
+}
+
+/** The redraw at the moment the cache expires. */
+let flip: { cancel: () => void } | undefined
+const armFlip = async ($: EngineInterface): Promise<void> => {
+  const c = await read($, cache)
+  flip?.cancel()
+  flip = undefined
+  const left = c ? expiryOf(c) - (await $.clock.now()) : 0
+  if (left > 0) flip = $.clock.after(left, () => $.ui.invalidate('ui.render'))
 }
 
 export const register: Register = on => {
@@ -164,6 +246,7 @@ export const register: Register = on => {
     await pull($).catch(() => undefined)
     await measureSpend($).catch(() => undefined)
     await readTone($).catch(() => undefined)
+    await armFlip($).catch(() => undefined)
     $.clock.every(TICK_MS, () => $.ui.invalidate('ui.render'))
     return r
   })
@@ -186,6 +269,10 @@ export const register: Register = on => {
       const tokens = e.context.tokens
       await update($, cache, c => (c ? { ...c, tokens, window: e.context.window || c.window } : c))
     }
+    if (e.changed.includes('promptCache')) {
+      await update($, cache, c => (c ? withEngine(c, e.promptCache) : c))
+      await armFlip($).catch(() => undefined)
+    }
     return next(e)
   })
 
@@ -195,35 +282,53 @@ export const register: Register = on => {
     if (e.source === 'clear' || e.source === 'compact') {
       await update($, cache, () => null)
       await update($, last, () => null)
-      await update($, spend, () => ({ usd: null, cold: 0, pendingCold: false }))
+      // A compaction carries the session on, and its spend with it.
+      await update($, spend, s => ({ usd: null, cold: e.source === 'compact' ? s.cold : 0 }))
       await measureSpend($).catch(() => undefined)
       await update($, fold, () => null)
+      await armFlip($)
     } else if ((e.source === 'resume' || e.source === 'fork') && typeof e.seconds_since_last_response === 'number') {
       const now = await $.clock.now()
-      const lastAt = now - e.seconds_since_last_response * 1000
+      const awayMs = e.seconds_since_last_response * 1000
       const window = (await $.session.usage()).context.window
       const model = typeof e.model === 'string' ? e.model : await $.session.model()
       const tokens = typeof e.context_tokens === 'number' ? e.context_tokens : 0
-      await update($, cache, () => ({ lastAt, tokens, window, model }))
+      const isExpired = e.prompt_cache_likely_expired === true
+      // The engine says whether the cache lapsed, not its lifetime: gone within the hour, it was the short one.
+      const ttl: Ttl = isExpired && awayMs < TTL_MS['1h'] ? '5m' : '1h'
+      // Only a lapsed cache is sure to be written again, so only then is there something to have missed.
+      await update($, cache, () => ({ lastAt: now - awayMs, tokens, window, model, heldBy: model, ttl, cached: isExpired ? tokens : 0 }))
       await update($, last, () => null)
-      await update($, spend, () => ({ usd: null, cold: 0, pendingCold: e.prompt_cache_likely_expired === true }))
+      await update($, spend, () => ({ usd: null, cold: 0 }))
       await measureSpend($).catch(() => undefined)
+      await armFlip($)
     }
     return r
   }).catch(($, e, next) => next(e)) // a band that fails to seed never holds up the session
 
-  // Each main-thread request reads or writes the cache, so its start resets the hour.
+  // A cache belongs to one model, so a switch prices the next message as a re-write before it is sent.
+  on('classic.PostModelSwitch', async ($, e, next) => {
+    const r = await next(e)
+    await update($, cache, c => (c ? { ...c, model: e.to_model, heldBy: c.heldBy ?? c.model } : c))
+    return r
+  }).catch(($, e, next) => next(e))
+
+  // Each main-thread request renews the cache from its start, and its response says what the cache served.
   on('turn.step', async function* ($, e, next) {
-    if (!e.agentId) {
-      const now = await $.clock.now()
-      const before = await read($, cache)
-      // A request that finds the cache past its hour re-writes the whole context.
-      if (before && before.lastAt > 0 && now - before.lastAt >= TTL_MS) {
-        await update($, spend, s => ({ ...s, pendingCold: true }))
-      }
-      await update($, cache, c => ({ lastAt: now, tokens: c?.tokens ?? 0, window: c?.window ?? 0, model: c?.model ?? null }))
+    if (e.agentId) return yield* next(e)
+    const now = await $.clock.now()
+    const before = await read($, cache)
+    // The engine's expiry was the last request's: until it reports this one's, the clock stands in.
+    await update($, cache, c => ({ tokens: 0, window: 0, ...c, lastAt: now, model: e.model, heldBy: e.model, expiresAt: undefined }))
+    const r = yield* next(e)
+    if (r.usage) {
+      await settle($, e.turnId, before, now, r.usage).catch(() => undefined)
+      await armFlip($).catch(() => undefined)
+    } else if (before) {
+      // No response arrived, so the cache is as it was.
+      await update($, cache, () => before)
     }
-    yield* next(e)
+    return r
   })
 
   on('turn.complete', async ($, e, next) => {
@@ -232,20 +337,19 @@ export const register: Register = on => {
     const now = await $.clock.now()
     const c = await read($, cache)
     // turn.step stamps the exact request time; when no step of this turn did, the turn's end is the floor.
-    const lastAt = !c || now - c.lastAt > e.durationMs ? now : c.lastAt
+    const lastAt = !c || (e.usage && now - c.lastAt > e.durationMs) ? now : c.lastAt
     await measureCache($, lastAt, e.usage?.model ?? null)
     await measureSpend($).catch(() => undefined)
+    await armFlip($).catch(() => undefined)
     const u = e.usage
     if (u) {
-      await update($, last, () => ({ read: u.cache_read_input_tokens, write: u.cache_creation_input_tokens, input: u.input_tokens }))
-    }
-    const s = await read($, spend)
-    if (s.pendingCold && u) {
-      const m = MODELS.find(x => x.id === familyOf(u.model))
-      const extra = m ? coldCost(m, u.cache_creation_input_tokens) : 0
-      await update($, spend, x => ({ ...x, cold: x.cold + extra, pendingCold: false }))
-    } else if (s.pendingCold) {
-      await update($, spend, x => ({ ...x, pendingCold: false }))
+      const miss = c?.miss?.turnId === e.turnId ? c.miss.why : undefined
+      await update($, last, () => ({
+        read: u.cache_read_input_tokens,
+        write: u.cache_creation_input_tokens,
+        input: u.input_tokens,
+        ...(miss ? { miss } : {}),
+      }))
     }
     return r
   })
@@ -294,7 +398,7 @@ export const register: Register = on => {
     // The cache state always sits in the row beside the windows, open card or not.
     const inlineCache = view !== null
     const ctxWide = view ? ctxOf(view, CELLS) : null
-    const spendText = view && view.spend !== null ? usd(view.spend) : null
+    const spendText = view && view.spend !== null ? `~${usd(view.spend)}` : null
     const extra =
       (ctxWide ? len('CTX ') + CELLS + 1 + len(`${ctxWide.pct}%`) + 3 : 0) + (spendText ? len('SESSION ') + len(spendText) + 3 : 0)
     const plan = planOf(
@@ -468,15 +572,18 @@ export const register: Register = on => {
           <Box flexDirection="row" flexWrap="wrap">{body}</Box>
         </Box>
       )
-      const share = view.window > 0 ? `${Math.round((view.tokens / view.window) * 100)}% of the ${tok(view.window)} context` : ''
+      const size = cold ? view.rewrite : view.tokens
+      const columnsShown = columnsOf(view)
+      const share = view.window > 0 ? `${Math.round((size / view.window) * 100)}% of the ${tok(view.window)} context` : ''
       card = (
         <Box key="card" flexDirection="column" paddingX={1} paddingTop={1}>
           {line('idle', 'Idle', [
             <Text key="v" color={p.ink} bold>{view.idle}</Text>,
-            <Text key="s" color={hue}>{cold ? ' · cache expired' : ` · cold in ${view.leftMin}m`}</Text>,
+            <Text key="s" color={hue}>{cold ? ` · ${view.why}` : ` · cold in ${view.leftMin}m`}</Text>,
+            <Text key="t" color={p.muted}>{` · ${view.ttl} cache`}</Text>,
           ])}
-          {line('size', cold ? 'Re-sent' : 'In cache', [
-            <Text key="v" color={p.ink} bold>{tok(view.tokens)} tokens</Text>,
+          {line('size', cold ? 'Re-write' : 'In cache', [
+            <Text key="v" color={p.ink} bold>{tok(size)} tokens</Text>,
             share ? <Text key="s" color={p.muted}>{` · ${share}`}</Text> : null,
           ])}
           {line('turn', 'Last turn', [
@@ -485,24 +592,25 @@ export const register: Register = on => {
             ) : (
               <Text key="v" color={view.hit * 100 >= HIT_OK ? p.sage : p.amber} bold>{`${Math.round(view.hit * 100)}% read from cache`}</Text>
             ),
+            view.miss ? <Text key="m" color={p.amber}>{` · missed: ${view.miss}`}</Text> : null,
           ])}
           {line('spend', 'Session', [
             view.spend === null ? (
               <Text key="v" color={p.muted}>cost unknown</Text>
             ) : (
-              <Text key="v" color={p.ink} bold>{usd(view.spend)}</Text>
+              <Text key="v" color={p.ink} bold>{`~${usd(view.spend)}`}</Text>
             ),
-            view.spend !== null && view.cold > 0 ? <Text key="s" color={p.muted}>{` · ${usd(view.cold)} from cold re-writes`}</Text> : null,
+            view.spend !== null && view.rewrites > 0 ? <Text key="s" color={p.muted}>{` · ${est(view.rewrites)} from cache re-writes`}</Text> : null,
           ])}
-          {line('cost', 'Next msg', MODELS.map((m, i) => {
+          {line('cost', 'Next msg', [...columnsShown.map((m, i) => {
             const isMine = m.id === mine?.id
-            const sep = i < MODELS.length - 1 ? '   ' : ''
+            const sep = i < columnsShown.length - 1 ? '   ' : ''
             return (
               <Text key={m.id} color={isMine ? p.ink : p.muted} bold={isMine}>
-                {`${m.name} ${usd(costOf(m, view.mode, view.tokens))}${isMine ? ' (you)' : ''}${sep}`}
+                {`${m.name} ${est(costOf(m, view))}${isMine ? ' (you)' : ''}${sep}`}
               </Text>
             )
-          }))}
+          }), <Text key="note" color={p.muted}> · context only</Text>])}
         </Box>
       )
     }
