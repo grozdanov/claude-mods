@@ -3,7 +3,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On, SessionPromptCache } from 'claude-code'
 
 import { MODELS, costOf, versionOf, writeCost } from './art'
-import { viewOf } from './register'
+import { runsOutIn, viewOf } from './register'
 
 const HOUR = 3_600_000
 const START = Date.parse('2026-10-21T12:00:00Z')
@@ -257,4 +257,43 @@ test('prices: by version, by lifetime, by Haiku\'s prompt tier, and none for an 
   expect(price('opus-5-6').toFixed(4)).toBe('0.0400')
   expect(price('sonnet-5-6').toFixed(4)).toBe('0.8000')
   expect(MODELS.find(m => m.id === viewOf({ ...facts, model: 'claude-opus-9-1' }, START)!.mine)).toBeUndefined()
+})
+
+test('a window on pace to run out early says when; one that lasts stays quiet', async ($, on) => {
+  world(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  // 7D: 90% used in 87 of 168 hours, so the last 10% lasts 9h 40m. 5H: 4% used.
+  for (const columns of [200, 60]) {
+    const ui = await $.ui.mount({ ...band(columns), surface: 'terminal' })
+    const found = await ui.findAll({ type: 'Text', text: /^ · out in/ })
+    expect(found.map(x => x.text).join('|')).toBe(' · out in ~9h 40m')
+    expect(found[0]?.props.color).toBe('#e3a35e')
+    await ui.unmount()
+  }
+})
+
+test('a forecast takes the reset time\'s place before it breaks the row', async ($, on) => {
+  world(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await reply($)
+  const ui = await $.ui.mount(terminal)
+  expect(await ui.find({ type: 'Text', text: /^ · out ~9h 40m$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /3d 9h/ })).toBeUndefined()
+  // Still the one-row form; stacked writes "25% full".
+  expect(await ui.find({ type: 'Text', text: /^ 25%$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the forecast: average pace, and quiet when early, spent, stale or close to the reset', () => {
+  /** A 5-hour window this many minutes in. */
+  const at = (minutes: number, percentUsed: number) =>
+    runsOutIn({ kind: 'five_hour', percentUsed, resetsAt: new Date(START + 5 * HOUR - minutes * 60_000).toISOString() }, START)
+  expect(at(120, 60)).toBe(80 * 60_000)
+  expect(at(120, 40)).toBe(null) // lasts exactly to the reset
+  expect(at(120, 41)).toBe(null) // runs out 7 minutes early: too close to call
+  expect(at(20, 50)).toBe(null) // too soon to tell
+  expect(at(60, 9)).toBe(null)
+  expect(at(120, 100)).toBe(null) // already spent
+  expect(at(301, 60)).toBe(null) // already reset
+  expect(runsOutIn({ kind: 'five_hour', percentUsed: 60 }, START)).toBe(null)
 })
