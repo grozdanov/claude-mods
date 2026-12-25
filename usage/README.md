@@ -2,6 +2,8 @@
 
 A calm band above the prompt, drawn in the Scandinavian / Calm Utility style. It shows how much of your 7-day (7D) and 5-hour (5H) usage windows is **left**, as an ink dot bar with the reset time. A window under 15% gets an ochre **LOW**.
 
+When you're on pace to use up a window before it resets, the band says so in ochre, such as **out in ~1h 20m**. The forecast assumes you keep using it at your average pace since the window began, so a burst or a break shifts it. Where the row is short of space, the forecast takes the place of LOW and the reset time. It stays quiet until a tenth of the window has passed and a tenth is used, and when you'd only just run out before the reset.
+
 After your first reply it also tracks the prompt cache, which keeps your chat cheap to continue. It lasts an hour after your last message on a Claude subscription, and 5 minutes on an API key or once a subscription draws on usage credits. Claude Code reports which one applies and when it expires, and the band follows that:
 
 - **WARM** (sage, the robot bobs slowly): the cache is live. The band shows the minutes left and what loading the chat for your next message costs at the cache-read rate.

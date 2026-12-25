@@ -10,7 +10,8 @@ import type { CacheView, Palette } from './art'
 
 // A calm band above the prompt (Scandinavian / Calm Utility). It shows how much
 // of each usage window is LEFT, 7-day first, then 5-hour, as a dot bar in ink
-// with the reset time; a window under 15% adds an ochre LOW.
+// with the reset time; a window under 15% adds an ochre LOW, and one on pace to run
+// out before it resets says when, in ochre too.
 //
 // After the first reply it also tracks the prompt cache: WARM (sage, the robot
 // bobs slowly) while the next message will read it, then COLD (teal, the robot is
@@ -47,6 +48,13 @@ const tone = atom({ plugin: 'usage', key: 'tone' } as const, 'dark' as Tone)
 
 const NAMES: Record<string, string> = { seven_day: '7D', five_hour: '5H' }
 const ORDER: Record<string, number> = { seven_day: 0, five_hour: 1 }
+const HOUR_MS = 3_600_000
+const LENGTH_MS: Record<string, number> = { seven_day: 7 * 24 * HOUR_MS, five_hour: 5 * HOUR_MS }
+/** How much of a window must have passed, and how much be used (percent), before its pace means anything. */
+const PACE_AFTER = 0.1
+const PACE_USED = 10
+/** How far ahead of the reset, as a share of the window, running out must fall: any closer is within the estimate's error. */
+const PACE_EARLY = 0.05
 
 /** Only the two session windows, 7D first; a gateway's spend limit is not this band's. */
 export const clean = (list: readonly Window[]): Window[] =>
@@ -75,6 +83,20 @@ export const whyOf = (causes: readonly string[] | undefined): string => {
 
 /** When the cache expires: the engine's word, else its lifetime from the last request. */
 const expiryOf = (c: CacheFacts): number => c.expiresAt ?? c.lastAt + TTL_MS[c.ttl ?? '1h']
+
+/**
+ * Milliseconds until a window runs out at its average pace so far, or null when
+ * it should last to its reset, is already spent, or has too little behind it to tell.
+ */
+export const runsOutIn = (w: Window, now: number): number | null => {
+  const length = LENGTH_MS[w.kind]
+  const untilReset = w.resetsAt ? Date.parse(w.resetsAt) - now : NaN
+  if (!length || !(untilReset > 0) || w.percentUsed < PACE_USED || w.percentUsed >= 100) return null
+  const elapsed = length - untilReset
+  if (elapsed < length * PACE_AFTER) return null
+  const left = (elapsed / w.percentUsed) * (100 - w.percentUsed)
+  return untilReset - left >= length * PACE_EARLY ? left : null
+}
 
 /** What the cache drawings read, or null until a request and its context size are known. */
 export const viewOf = (
@@ -120,12 +142,13 @@ export const ctxOf = (v: CacheView, cells: number): { pct: number; on: number; o
 }
 
 /** One window as the band writes it. */
-export type Part = { name: string; on: number; off: number; left: number; low: boolean; reset: string }
+export type Part = { name: string; on: number; off: number; left: number; low: boolean; out: string; reset: string }
 
 export const partOf = (w: Window, cells: number, now: number): Part => {
   const left = Math.max(0, Math.min(100, Math.round(100 - w.percentUsed)))
   const on = Math.max(0, Math.min(cells, Math.round((left / 100) * cells)))
-  return { name: NAMES[w.kind] ?? w.kind.toUpperCase(), on, off: cells - on, left, low: left < LOW_AT, reset: fmtReset(w.resetsAt, now) }
+  const out = runsOutIn(w, now)
+  return { name: NAMES[w.kind] ?? w.kind.toUpperCase(), on, off: cells - on, left, low: left < LOW_AT, out: out === null ? '' : `out in ~${fmtSpan(out)}`, reset: fmtReset(w.resetsAt, now) }
 }
 
 /** The cache's one-line summary: warm leads with time left, cold with the price. */
@@ -140,23 +163,29 @@ export const summaryOf = (v: CacheView): { lead: string; rest: string } => {
 
 const len = (s: string): number => [...s].length
 const wideLen = (p: Part, cells: number, resetsWord: boolean): number =>
-  len(p.name) + 1 + cells + 1 + len(`${p.left}% left`) + (p.low ? 4 : 0) + (p.reset ? 3 + (resetsWord ? 7 : 0) + len(p.reset) : 0)
+  len(p.name) + 1 + cells + 1 + len(`${p.left}% left`) + (p.low ? 4 : 0) + (p.out ? 3 + len(p.out) : 0) + (p.reset ? 3 + (resetsWord ? 7 : 0) + len(p.reset) : 0)
 const blockLen = (p: Part, cells: number): number =>
-  Math.max(len(p.name) + 1 + cells, len(`${p.left}% left`) + (p.low ? 4 : 0), p.reset ? 7 + len(p.reset) : 0)
+  Math.max(len(p.name) + 1 + cells, len(`${p.left}% left`) + (p.low ? 4 : 0) + (p.out ? 3 + len(p.out) : 0), p.reset ? 7 + len(p.reset) : 0)
 
-export type Plan = { kind: 'wide' | 'stacked' | 'tight'; resetsWord: boolean }
+/** `brief`: a forecast stands in for its window's LOW and reset time, to keep the band on one row. */
+export type Plan = { kind: 'wide' | 'stacked' | 'tight'; resetsWord: boolean; brief: boolean }
+
+/** The parts with a short forecast in place of LOW and the reset time, where there is one. */
+const briefly = (parts: Part[]): Part[] => parts.map(p => (p.out ? { ...p, low: false, out: p.out.replace('out in', 'out'), reset: '' } : p))
 
 /** The roomiest layout that fits the band's columns: one row, stacked blocks, or the cache on a row of its own. */
 export const planOf = (parts: Part[], cacheCells: number, hasButton: boolean, columns: number, extra = 0): Plan => {
   const label = 5 + 2
   const tail = (cacheCells > 0 ? cacheCells + 2 : 0) + (hasButton ? BUTTON_CELLS : 0) + extra
-  for (const resetsWord of [true, false]) {
-    const row = label + parts.reduce((n, p) => n + wideLen(p, CELLS, resetsWord) + 3, 0) + tail
-    if (row <= columns) return { kind: 'wide', resetsWord }
+  for (const brief of [false, true]) {
+    for (const resetsWord of [true, false]) {
+      const row = label + (brief ? briefly(parts) : parts).reduce((n, p) => n + wideLen(p, CELLS, resetsWord) + 3, 0) + tail
+      if (row <= columns) return { kind: 'wide', resetsWord, brief }
+    }
   }
   const stacked = label + 1 + parts.reduce((n, p) => n + blockLen(p, CELLS) + 3, 0) + tail
-  if (stacked <= columns) return { kind: 'stacked', resetsWord: true }
-  return { kind: 'tight', resetsWord: true }
+  if (stacked <= columns) return { kind: 'stacked', resetsWord: true, brief: false }
+  return { kind: 'tight', resetsWord: true, brief: false }
 }
 
 const pull = async ($: EngineInterface): Promise<void> => {
@@ -409,20 +438,23 @@ export const register: Register = on => {
       extra,
     )
     const cells = plan.kind === 'tight' ? TIGHT_CELLS : CELLS
-    const parts = list.map(w => partOf(w, cells, now))
+    const full = list.map(w => partOf(w, cells, now))
+    const parts = plan.brief ? briefly(full) : full
 
     const dots = (q: Part) => [
       <Text key="on" color={p.ink}>{'●'.repeat(q.on)}</Text>,
       <Text key="off" color={p.empty}>{'●'.repeat(q.off)}</Text>,
     ]
     const low = (q: Part) => (q.low ? <Text key="low" color={p.amber} bold> LOW</Text> : null)
+    const out = (q: Part) => (q.out ? <Text key="out" color={p.amber}>{` · ${q.out}`}</Text> : null)
 
     const wide = (q: Part, i: number) => (
       <Box key={`w-${i}`} flexDirection="row" flexShrink={0} marginRight={3}>
         <Text color={p.muted}>{q.name} </Text>
         {dots(q)}
-        <Text color={q.low ? p.amber : p.ink} bold> {q.left}% left</Text>
+        <Text color={q.low || q.out ? p.amber : p.ink} bold> {q.left}% left</Text>
         {low(q)}
+        {out(q)}
         {q.reset ? <Text color={p.muted}> · {plan.resetsWord ? 'resets ' : ''}{q.reset}</Text> : null}
       </Box>
     )
@@ -434,8 +466,9 @@ export const register: Register = on => {
           {dots(q)}
         </Box>
         <Box flexDirection="row">
-          <Text color={q.low ? p.amber : p.ink} bold>{q.left}% left</Text>
+          <Text color={q.low || q.out ? p.amber : p.ink} bold>{q.left}% left</Text>
           {low(q)}
+          {out(q)}
         </Box>
         {q.reset ? <Text color={p.muted}>resets {q.reset}</Text> : null}
       </Box>
