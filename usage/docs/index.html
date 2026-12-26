@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How the usage mod works</title>
+<meta name="description" content="A visual guide to the usage mod for Claude Code: what the band shows, how events become the band, and how its figures are worked out.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header class="top">
+  <h1>How the usage band works</h1>
+  <fieldset class="seg" id="theme">
+    <legend class="sr">Page theme</legend>
+    <label><input type="radio" name="theme" value="light"><span>Light</span></label>
+    <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
+  </fieldset>
+</header>
+<noscript><p class="lead">This page draws its pictures with JavaScript. The <a href="architecture.md">architecture notes</a> cover the same ground in text.</p></noscript>
+
+<main>
+  <section aria-labelledby="h-live">
+    <h2 id="h-live" class="sr">Try the band</h2>
+    <p class="lead">It sits above your prompt and shows what the next message will cost before you send it. Let time pass, switch models, then send one.</p>
+    <div class="app">
+      <div class="band" id="live"></div>
+      <div class="prompt"><span id="prompt-text">Ask for the next change</span><button id="send" type="button">Send message</button></div>
+    </div>
+    <p class="say" id="paid" role="status"></p>
+    <div class="controls">
+      <div class="control grow">
+        <label for="idle">Time since your last message <output id="idle-out"></output></label>
+        <div class="with-button"><input type="range" id="idle" min="0" max="90" value="6"><button id="play" type="button">Play</button></div>
+      </div>
+      <fieldset class="control"><legend>Cache lifetime</legend><div class="seg">
+        <label><input type="radio" name="ttl" value="5m"><span>5 min</span></label>
+        <label><input type="radio" name="ttl" value="1h" checked><span>1 hour</span></label>
+      </div></fieldset>
+      <fieldset class="control"><legend>Next message on</legend><div class="seg" id="models"></div></fieldset>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-path">
+    <h2 id="h-path">From event to band</h2>
+    <p>Pick something that happens and follow it to what changes on screen.</p>
+    <div class="scroll" tabindex="0" role="group" aria-label="Diagram of events, state and drawing"><svg id="path" viewBox="0 0 1160 640"></svg></div>
+    <p class="say" id="path-say" role="status"></p>
+  </section>
+
+  <section aria-labelledby="h-price">
+    <h2 id="h-price">Why cold costs more</h2>
+    <p>The area of each square is the price of loading the same 245k-token chat.</p>
+    <div class="control"><div class="seg" id="price-models" role="radiogroup" aria-label="Model"></div></div>
+    <div class="figure"><svg id="price" viewBox="0 0 1100 400" role="img"></svg></div>
+  </section>
+
+  <section aria-labelledby="h-miss">
+    <h2 id="h-miss">Spotting a cache miss</h2>
+    <p>Only tokens the cache already held, and had to be written again, count.</p>
+    <div class="figure"><svg id="miss" viewBox="0 0 1100 300" role="img"></svg></div>
+    <div class="controls"><div class="control grow"><label for="served">Read from the cache <output id="served-out"></output></label><input type="range" id="served" min="0" max="245" value="147"></div></div>
+  </section>
+
+  <section aria-labelledby="h-pace">
+    <h2 id="h-pace">Will the window last?</h2>
+    <p>Drag the dot. In the shaded area, your average pace runs out before the reset and the band warns you.</p>
+    <div class="figure">
+      <div class="band slim" id="pace-band"></div>
+      <svg id="pace" viewBox="0 0 1100 460" role="img"></svg>
+    </div>
+    <div class="controls">
+      <div class="control grow"><label for="elapsed">Window passed <output id="elapsed-out"></output></label><input type="range" id="elapsed" min="1" max="99" value="40"></div>
+      <div class="control grow"><label for="used">Usage used <output id="used-out"></output></label><input type="range" id="used" min="0" max="99" value="60"></div>
+      <fieldset class="control"><legend>Window</legend><div class="seg">
+        <label><input type="radio" name="win" value="5H" checked><span>5 hours</span></label>
+        <label><input type="radio" name="win" value="7D"><span>7 days</span></label>
+      </div></fieldset>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-fit">
+    <h2 id="h-fit">Fitting the space</h2>
+    <p>The band takes the roomiest layout that fits. Narrow it to see what gives way first.</p>
+    <div class="fit"><div class="band" id="fit"></div></div>
+    <p class="say" id="fit-say" role="status"></p>
+    <div class="controls"><div class="control grow"><label for="width">Band width <output id="width-out"></output></label><input type="range" id="width" min="35" max="100" value="100"></div></div>
+  </section>
+
+  <section aria-labelledby="h-files">
+    <h2 id="h-files">Which file does what</h2>
+    <p>Taller blocks hold more code. Arrows follow what loads or imports what.</p>
+    <div class="scroll" tabindex="0" role="group" aria-label="Diagram of the mod's files"><svg id="files" viewBox="0 0 1160 420"></svg></div>
+  </section>
+</main>
+<footer><p>Prices are list-price estimates from the mod's own table. Sample figures are made up. For the details in text, read the <a href="architecture.md">architecture notes</a>.</p></footer>
+<script src="art.js"></script>
+<script src="site.js"></script>
+</body>
+</html>

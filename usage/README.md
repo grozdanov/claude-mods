@@ -66,6 +66,7 @@ Subagents don't count: only your main chat moves the cache clock. In an older Cl
 - `hooks/art.ts` holds the palette, the prices and the SVG drawings (chip, robot, card).
 - `hooks/font.ts` holds Inter 4.0 (SIL OFL 1.1), subset and embedded, because an SVG can't reach the app's fonts.
 - `hooks/usage.test.tsx` holds the tests, which run with `claude plugin test <folder>`.
+- [`docs/architecture.md`](docs/architecture.md) explains how the mod works inside, and `docs/index.html` shows it in pictures: open it in a browser, or host the `docs` folder on any static server. After changing `art.ts` or `font.ts`, run `node docs/build.mjs` to refresh its copy of the drawings.
 
 ## License
 
